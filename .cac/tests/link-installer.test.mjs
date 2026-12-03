@@ -53,6 +53,12 @@ function runNode(script, args = [], opts = {}) {
   delete childEnv.CAC_LINK_NO_AUTO_CC;
   if (opts.env) {
     for (const [k, v] of Object.entries(opts.env)) {
+      if (process.platform === 'win32') {
+        const kl = k.toLowerCase();
+        for (const ek of Object.keys(childEnv)) {
+          if (ek.toLowerCase() === kl) delete childEnv[ek];
+        }
+      }
       if (v === undefined || v === null) delete childEnv[k];
       else childEnv[k] = String(v);
     }
@@ -113,6 +119,12 @@ function runSetupSh(args = [], opts = {}) {
   delete childEnv.CAC_LINK_NO_AUTO_CC;
   if (opts.env) {
     for (const [k, v] of Object.entries(opts.env)) {
+      if (process.platform === 'win32') {
+        const kl = k.toLowerCase();
+        for (const ek of Object.keys(childEnv)) {
+          if (ek.toLowerCase() === kl) delete childEnv[ek];
+        }
+      }
       if (v === undefined || v === null) delete childEnv[k];
       else childEnv[k] = String(v);
     }
@@ -1318,5 +1330,175 @@ describe('cac-base-link installer, 3-tier cc-base co-installation, F-01..F-11 re
 
     assertSnapshotExact(skillsSnap, path.join(target, '.claude', 'skills'), 'after safe uninstall');
     assertSnapshotExact(agentsSnap, path.join(target, '.claude', 'agents'), 'after safe uninstall');
+  });
+
+  test('[CLI & Doctor Contract] doctor --target/--root parity & duplicate rejection, Mode B .gitignore advisory, install stderr hint (--dry-run/--json quiet), and external cwd setup.sh doctor --source-check', () => {
+    const gitIn = (cwd, args) => spawnSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      shell: false,
+      windowsHide: true,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    });
+    const initRepo = (dir) => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'README.md'), '# git project\n', 'utf8');
+      gitIn(dir, ['init', '-b', 'main']);
+      if (!fs.existsSync(path.join(dir, '.git'))) gitIn(dir, ['init']);
+      gitIn(dir, ['config', 'user.email', 'tester@cac-link.local']);
+      gitIn(dir, ['config', 'user.name', 'CacLinkTester']);
+      gitIn(dir, ['config', 'core.autocrlf', 'false']);
+      gitIn(dir, ['config', 'commit.gpgsign', 'false']);
+      gitIn(dir, ['add', '-A']);
+      gitIn(dir, ['commit', '-m', 'chore: init']);
+    };
+
+    // 1. Mode B normal git repo without .gitignore:
+    //    - install (non-dry-run, non-json) emits 1 .gitignore hint line on stderr
+    //    - --dry-run and --json do NOT emit .gitignore hint on stderr
+    const dryGitRepo = nextDir('cli-gitignore-dry-json');
+    initRepo(dryGitRepo);
+    installRealCcBase(dryGitRepo);
+
+    const rDryGit = runNode(LINK_CLI, ['install', '--target', dryGitRepo, '--dry-run']);
+    assert.equal(rDryGit.status, 0, rDryGit.stderr);
+    assert.doesNotMatch(rDryGit.stderr, /\.gitignore/, '--dry-run must NOT emit .gitignore hint');
+
+    const rJsonGit = runNode(LINK_CLI, ['install', '--target', dryGitRepo, '--json']);
+    assert.equal(rJsonGit.status, 0, rJsonGit.stderr);
+    assert.doesNotMatch(rJsonGit.stderr, /\.gitignore/, '--json must NOT emit .gitignore hint');
+    assert.equal(JSON.parse(rJsonGit.stdout.trim()).status, 'ok');
+
+    const plainGitRepo = nextDir('cli-gitignore-plain');
+    initRepo(plainGitRepo);
+    installRealCcBase(plainGitRepo);
+    const rPlainInst = runNode(LINK_CLI, ['install', '--target', plainGitRepo]);
+    assert.equal(rPlainInst.status, 0, rPlainInst.stderr);
+    const hintLines = rPlainInst.stderr
+      .split(/\r?\n/)
+      .filter((l) => l.includes('.gitignore'));
+    assert.equal(hintLines.length, 1, `expected exactly 1 .gitignore hint line on stderr, got: ${JSON.stringify(hintLines)}`);
+
+    // 2. doctor.mjs --target <dir> and --target=<dir> parity with --root + duplicate target exit 2
+    const rDocTarget = runNode(DOCTOR_CLI, ['--target', plainGitRepo, '--json']);
+    assert.equal(rDocTarget.status, 0, rDocTarget.stdout + rDocTarget.stderr);
+    const docTargetObj = JSON.parse(rDocTarget.stdout.trim());
+    assert.equal(docTargetObj.ok, true);
+    assert.equal(docTargetObj.mode, 'downstream');
+    assert.ok(
+      docTargetObj.detail.warnings.some((w) => w.includes('.gitignore')),
+      `Mode B git repo without .gitignore must report .gitignore advisory: ${JSON.stringify(docTargetObj.detail.warnings)}`,
+    );
+
+    const rDocTargetEq = runNode(DOCTOR_CLI, [`--target=${plainGitRepo}`, '--json']);
+    assert.equal(rDocTargetEq.status, 0, rDocTargetEq.stdout + rDocTargetEq.stderr);
+    assert.deepEqual(JSON.parse(rDocTargetEq.stdout.trim()).detail.root, docTargetObj.detail.root);
+
+    const rDocRoot = runNode(DOCTOR_CLI, ['--root', plainGitRepo, '--json']);
+    assert.equal(rDocRoot.status, 0, rDocRoot.stdout + rDocRoot.stderr);
+    assert.deepEqual(JSON.parse(rDocRoot.stdout.trim()).detail.root, docTargetObj.detail.root);
+
+    for (const dupArgs of [
+      [plainGitRepo, '--target', dryGitRepo],
+      ['--root', plainGitRepo, '--target', dryGitRepo],
+      [`--target=${plainGitRepo}`, `--root=${dryGitRepo}`],
+      ['--target'],
+      ['--target='],
+    ]) {
+      const rDup = runNode(DOCTOR_CLI, dupArgs);
+      assert.equal(rDup.status, 2, `doctor.mjs must reject duplicate/missing target args ${JSON.stringify(dupArgs)} with exit 2, got ${rDup.status}`);
+    }
+
+    // 3. Adding /.cac/ or .cac/settings.json to .gitignore clears both doctor advisory and install stderr hint
+    fs.writeFileSync(path.join(plainGitRepo, '.gitignore'), '/.cac/\n', 'utf8');
+    const rDocIgnDir = runNode(DOCTOR_CLI, ['--target', plainGitRepo, '--json']);
+    assert.equal(rDocIgnDir.status, 0, rDocIgnDir.stderr);
+    assert.equal(
+      JSON.parse(rDocIgnDir.stdout.trim()).detail.warnings.some((w) => w.includes('.gitignore')),
+      false,
+      'ignoring /.cac/ must silence doctor .gitignore advisory',
+    );
+    const rUpgIgnDir = runNode(LINK_CLI, ['upgrade', '--target', plainGitRepo]);
+    assert.equal(rUpgIgnDir.status, 0, rUpgIgnDir.stderr);
+    assert.doesNotMatch(rUpgIgnDir.stderr, /\.gitignore/, 'ignoring /.cac/ must silence install/upgrade .gitignore hint');
+
+    fs.writeFileSync(path.join(plainGitRepo, '.gitignore'), '.cac/settings.json\n', 'utf8');
+    const rDocIgnSettings = runNode(DOCTOR_CLI, ['--target', plainGitRepo, '--json']);
+    assert.equal(rDocIgnSettings.status, 0, rDocIgnSettings.stderr);
+    assert.equal(
+      JSON.parse(rDocIgnSettings.stdout.trim()).detail.warnings.some((w) => w.includes('.gitignore')),
+      false,
+      'ignoring .cac/settings.json must silence doctor .gitignore advisory',
+    );
+
+    // 4. F-03 outer parent git repo subdirectory must NOT false-positive .gitignore hint in doctor or install
+    const f03Outer = nextDir('cli-gitignore-f03-outer');
+    initRepo(f03Outer);
+    const f03Child = path.join(f03Outer, 'untracked-child');
+    installRealCcBase(f03Child);
+    const rF03Inst = runNode(LINK_CLI, ['install', '--target', f03Child]);
+    assert.equal(rF03Inst.status, 0, rF03Inst.stderr);
+    assert.doesNotMatch(rF03Inst.stderr, /\.gitignore/, 'F-03 outer parent git subdir must NOT emit .gitignore hint on install');
+    const rF03Doc = runNode(DOCTOR_CLI, ['--target', f03Child, '--json']);
+    assert.equal(rF03Doc.status, 0, rF03Doc.stderr);
+    assert.equal(
+      JSON.parse(rF03Doc.stdout.trim()).detail.warnings.some((w) => w.includes('.gitignore')),
+      false,
+      'F-03 outer parent git subdir must NOT emit .gitignore advisory in doctor',
+    );
+
+    // 5. External cwd (/tmp) running `cac-base-link.mjs doctor --source-check` and `setup.sh doctor --source-check` -> exit 0
+    const externalTmpCwd = fs.realpathSync.native(os.tmpdir());
+    const rCliSrc = runNode(LINK_CLI, ['doctor', '--source-check', '--json'], { cwd: externalTmpCwd });
+    assert.equal(rCliSrc.status, 0, `external cwd CLI doctor --source-check failed: ${rCliSrc.stderr}\n${rCliSrc.stdout}`);
+    const cliSrcObj = JSON.parse(rCliSrc.stdout.trim());
+    assert.equal(cliSrcObj.ok, true);
+    assert.equal(cliSrcObj.mode, 'source');
+    assert.equal(fs.realpathSync.native(cliSrcObj.detail.root), fs.realpathSync.native(REPO_ROOT));
+
+    if (hasPosixBash()) {
+      const rShSrc = runSetupSh(['doctor', '--source-check'], { cwd: externalTmpCwd });
+      assert.equal(rShSrc.status, 0, `external cwd setup.sh doctor --source-check failed: ${rShSrc.stderr}\n${rShSrc.stdout}`);
+      assert.match(rShSrc.stdout, /doctor\(source\): 通过/);
+    }
+  });
+
+  test('[RED-LOCK ADVISORY-2] cac-base-link.mjs rejects duplicate --target options with exit 2', () => {
+    const dirA = nextDir('dup-target-a');
+    const dirB = nextDir('dup-target-b');
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+
+    const rDupSpace = runNode(LINK_CLI, ['doctor', '--target', dirA, '--target', dirB]);
+    assert.equal(
+      rDupSpace.status,
+      2,
+      `cac-base-link.mjs doctor --target <dirA> --target <dirB> must exit 2, got ${rDupSpace.status}`,
+    );
+
+    const rDupEq = runNode(LINK_CLI, ['doctor', `--target=${dirA}`, `--target=${dirB}`]);
+    assert.equal(
+      rDupEq.status,
+      2,
+      `cac-base-link.mjs doctor --target=<dirA> --target=<dirB> must exit 2, got ${rDupEq.status}`,
+    );
+
+    const rDupMixed = runNode(LINK_CLI, ['doctor', '--target', dirA, `--target=${dirB}`]);
+    assert.equal(
+      rDupMixed.status,
+      2,
+      `cac-base-link.mjs doctor --target <dirA> --target=<dirB> must exit 2, got ${rDupMixed.status}`,
+    );
+
+    const dryA = nextDir('dup-inst-a');
+    const dryB = nextDir('dup-inst-b');
+    const rDupInst = runNode(LINK_CLI, ['install', '--target', dryA, '--target', dryB, '--dry-run']);
+    assert.equal(
+      rDupInst.status,
+      2,
+      `cac-base-link.mjs install --target <dirA> --target <dirB> --dry-run must exit 2, got ${rDupInst.status}`,
+    );
+    assert.equal(fs.existsSync(dryA), false);
+    assert.equal(fs.existsSync(dryB), false);
   });
 });

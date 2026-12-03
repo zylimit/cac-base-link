@@ -31,12 +31,12 @@ cac-base-link/
     ├── rules/
     │   └── AGENTS.md                  # 无 YAML 头自动注入入口：@../../.claude/CLAUDE.md + 宿主补充协议
     ├── hooks/
-    │   ├── cc-bridge.mjs              # 12 动作统一调度器 -> 注入 CLAUDE_PROJECT_DIR 与 GIT_CEILING_DIRECTORIES 转调 .claude/hooks/*.mjs
+    │   ├── cc-bridge.mjs              # 12 动作统一调度器 -> 注入 CLAUDE_PROJECT_DIR、本地 node_modules/.bin PATH 与 GIT_CEILING_DIRECTORIES 转调 .claude/hooks/*.mjs
     │   └── lib/
     │       ├── root.mjs               # 词法+realpath 双遍历寻根、Git 边界识别、毫秒级 ensureCcLinks 自愈
-    │       └── ps-floor.mjs           # Bash + PowerShell 双壳危险命令、密钥外泄硬地板与安全 .env 命令识别
+    │       └── ps-floor.mjs           # Bash + PowerShell 双壳危险命令（含 pkill --full / killall / Stop-Process 宿主防护）、三轮红蓝加固密钥防泄漏引擎与 checkSecretExfilWithMeta 协同识别
     └── scripts/
-        └── doctor.mjs                 # 双模式自检（源仓 Mode A / 下游项目联接与技能角色枚举 Mode B）
+        └── doctor.mjs                 # 双模式自检（源仓 Mode A / 下游项目联接、技能角色枚举与 .gitignore 建议 Mode B，支持 --target/--root 互斥校验）
 ```
 
 ## 3. Hook 桥接矩阵（`cc-bridge.mjs`）
@@ -45,7 +45,7 @@ cac-base-link/
 |---|---|---|---|
 | `SessionStart` | `*` | `session-start` | 前置 `ensureCcLinks` 自愈链接 → `check-evolution` + `session-rules-banner` → `recap-on-dirty`（外层未追踪父 `.git` 时改为边界提示）→ 追加 `buildStartupSnapshot` → 合并为**单行 JSON** |
 | `UserPromptSubmit` | `*` | `user-prompt-submit` | `/release-builder` 检查 `.claude/.needs-review` 待审阻断；其余转调 `detect-feedback-signal.mjs`（规范化单处 `hookSpecificOutput.additionalContext`） |
-| `PreToolUse` | `Bash\|PowerShell\|Shell` | `pre-bash` | 先跑 `ps-floor.mjs` 双壳安全硬地板（exit 2）→ 拦截向未 `git init` 外层父仓 `git commit` → `win32` 原生 `node <tsc> --noEmit` 补检 → 安全单条 PowerShell `Test-Path`/`Copy-Item`/`Move-Item` `.env` 跳过 POSIX 误拦 → 依次转调 `{pre-commit-check,kill-dev-ports,dangerous-pkill-guard,secret-exfil-guard}.mjs` |
+| `PreToolUse` | `Bash\|PowerShell\|Shell` | `pre-bash` | 先跑 `ps-floor.mjs` 双壳安全硬地板（危险命令含 `pkill -f/--full`、`killall` 强制信号/宿主名及 PowerShell `Stop-Process`/`spps`/`kill` 宿主进程防护；密钥防泄漏支持解释器 heredoc、正则安全 glob、`tar`/`rsync --exclude` 白名单、脱敏诊断 `命中动词`/`触发片段`，命中即 exit 2 并单写 `.claude/evidence/gate-block.log`）→ 结合 `resolveGitCommitRoot` 拦截向未 `git init` 外层父仓提交（放行显式 `git -C <otherOwnRepo> commit`）→ `win32` 原生 `node <tsc> --noEmit` 补检 → 四类已审安全形态通过 `checkSecretExfilWithMeta` 跳过上游 POSIX `secret-exfil-guard.mjs` 防误杀 → 依次转调 `{pre-commit-check,kill-dev-ports,dangerous-pkill-guard,secret-exfil-guard}.mjs` |
 | `PreToolUse` | `Skill` | `pre-skill` | `skill === "release-builder"` 时检查 `.claude/.needs-review`（非空则 stderr + exit 2 硬拦；干净则注入发布前置卡点提醒） |
 | `PreToolUse` | `Edit\|Write\|MultiEdit\|NotebookEdit` | `pre-write` | 放行 `.cac/**` → 桥接层统一对非授权写码者（主 Agent / 只读子代理 / 缺 `agent_type`）拦截业务源码写入 → 归一相对路径转调 `no-direct-code-guard.mjs` |
 | `PreToolUse` | `Agent\|Task` | `pre-agent` | `trackedSubdir` 识别当前子目录 2h 内有效 `.red-verified`/`.tdd-exempt` → 转调 `tdd-gate.mjs` |

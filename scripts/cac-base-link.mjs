@@ -142,6 +142,9 @@ export function parseCliArgs(argv) {
         const val = a.slice(eq + 1);
         if (KNOWN_VALUE_FLAGS.has(key)) {
           if (!val) usageDie(`选项 --${key}= 缺少参数值`);
+          if (key === 'target' && Object.prototype.hasOwnProperty.call(kv, 'target')) {
+            usageDie(`选项 --target 重复传入：首次为 ${kv.target}，重复为 ${val}`);
+          }
           kv[key] = val;
         } else if (KNOWN_BOOLEAN_FLAGS.has(key)) {
           if (val === 'true' || val === '1') flags.add(key);
@@ -157,6 +160,9 @@ export function parseCliArgs(argv) {
           const next = argv[i + 1];
           if (next === undefined || next.startsWith('-')) {
             usageDie(`选项 --${key} 后面缺少参数值`);
+          }
+          if (key === 'target' && Object.prototype.hasOwnProperty.call(kv, 'target')) {
+            usageDie(`选项 --target 重复传入：首次为 ${kv.target}，重复为 ${next}`);
           }
           kv[key] = next;
           i++;
@@ -1349,6 +1355,64 @@ export function runUninstall(targetDir, opts = {}) {
 // Reporting, pack-check, and release
 // ---------------------------------------------------------------------------
 
+function sameRealPathDir(a, b) {
+  try {
+    const ra = fs.realpathSync.native ? fs.realpathSync.native(a) : fs.realpathSync(a);
+    const rb = fs.realpathSync.native ? fs.realpathSync.native(b) : fs.realpathSync(b);
+    const pa = toPosix(ra).replace(/\/+$/, '') || '/';
+    const pb = toPosix(rb).replace(/\/+$/, '') || '/';
+    return process.platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+  } catch {
+    return false;
+  }
+}
+
+function shouldSuggestGitignoreCac(targetDir) {
+  try {
+    const absTarget = path.resolve(targetDir);
+    const topRes = spawnSync('git', ['-C', absTarget, 'rev-parse', '--show-toplevel'], {
+      shell: false,
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    const topLevel = topRes.status === 0 ? String(topRes.stdout || '').trim() : '';
+    if (!topLevel) return false;
+    if (!sameRealPathDir(topLevel, absTarget)) {
+      const trkSub = spawnSync('git', ['-C', absTarget, 'ls-files', '--error-unmatch', '.'], {
+        shell: false,
+        windowsHide: true,
+        encoding: 'utf8',
+        timeout: 3000,
+      });
+      if (trkSub.status !== 0) return false;
+    }
+    const ignDir = spawnSync('git', ['-C', absTarget, 'check-ignore', '-q', '.cac'], {
+      shell: false,
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    if (ignDir.status === 0) return false;
+    const ignSettings = spawnSync('git', ['-C', absTarget, 'check-ignore', '-q', '.cac/settings.json'], {
+      shell: false,
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    if (ignSettings.status === 0) return false;
+    const trk = spawnSync('git', ['-C', absTarget, 'ls-files', '.cac'], {
+      shell: false,
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    return trk.status === 0 && String(trk.stdout || '').trim() === '';
+  } catch {
+    return false;
+  }
+}
+
 function printInstallReport(res, cmd, jsonMode) {
   if (jsonMode) {
     process.stdout.write(
@@ -1414,6 +1478,12 @@ function printInstallReport(res, cmd, jsonMode) {
   if (res.pendingCcBase) {
     process.stderr.write(
       'setup: 提示——检测到 .claude/ 尚未安装；已完整装入 .cac/ 桥接壳，后续装好 cc-base 后重跑 setup 或启动 codeagent 会话将由 SessionStart 自动补建联接。\n',
+    );
+  }
+
+  if (shouldSuggestGitignoreCac(res.target)) {
+    process.stderr.write(
+      'setup: 建议将 /.cac/ 加入 .gitignore（避免 .cac/skills 与 .cac/agents 目录软链污染 git status 及触发 three-file-sync-gate 误报）。\n',
     );
   }
 
@@ -1587,6 +1657,7 @@ function handlePackCheck(flags) {
     ['selftest-settings-merge', path.join(FRAMEWORK_ROOT, 'scripts', 'lib', 'settings-merge.mjs')],
     ['selftest-manifest', path.join(FRAMEWORK_ROOT, 'scripts', 'lib', 'manifest.mjs')],
     ['selftest-cc-dep', path.join(FRAMEWORK_ROOT, 'scripts', 'lib', 'cc-dep.mjs')],
+    ['selftest-ps-floor', path.join(FRAMEWORK_ROOT, '.cac', 'hooks', 'lib', 'ps-floor.mjs')],
   ];
   for (const [name, script] of libSelftests) {
     const r = runNodeSubprocess(script, ['--selftest'], FRAMEWORK_ROOT);
@@ -2000,7 +2071,9 @@ function main() {
     }
 
     case 'doctor': {
-      const target = resolveTargetArg(kv, positional, 'doctor');
+      const target = (flags.has('source-check') && !kv.target && positional.length === 0)
+        ? FRAMEWORK_ROOT
+        : resolveTargetArg(kv, positional, 'doctor');
       const v = validateTargetPath(target);
       if (!v.ok) {
         process.stderr.write(`doctor: ${v.message}\n`);

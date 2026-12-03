@@ -274,7 +274,28 @@ try {
   Assert-True ($rDoc.ExitCode -eq 0) ("Downstream doctor.mjs failed: " + $rDoc.Stdout)
   $docObj = $rDoc.Stdout | ConvertFrom-Json
   Assert-True ([bool]$docObj.ok) 'Downstream doctor.mjs ok must be true'
-  Step-Pass 'Tier 1 3x repeated install idempotency, zero root file intrusion, OS links, and doctor.mjs passed'
+
+  $rDocTarget = Invoke-NodeJson $docScript @('--target', $projTarget, '--json')
+  Assert-True ($rDocTarget.ExitCode -eq 0) ("Downstream doctor.mjs --target failed: " + $rDocTarget.Stdout)
+  Assert-True ([bool](($rDocTarget.Stdout | ConvertFrom-Json).ok)) 'doctor.mjs --target ok must be true'
+
+  $rDocTargetEq = Invoke-NodeJson $docScript @("--target=$projTarget", '--json')
+  Assert-True ($rDocTargetEq.ExitCode -eq 0) ("Downstream doctor.mjs --target= failed: " + $rDocTargetEq.Stdout)
+  Assert-True ([bool](($rDocTargetEq.Stdout | ConvertFrom-Json).ok)) 'doctor.mjs --target= ok must be true'
+
+  $rDocDup = Invoke-NodeJson $docScript @('--root', $projTarget, '--target', $projTarget)
+  Assert-True ($rDocDup.ExitCode -eq 2) ("doctor.mjs duplicate --root/--target must exit 2, got: " + $rDocDup.ExitCode)
+
+  Push-Location -LiteralPath $TmpBase
+  try {
+    $rExtSrcDoc = Invoke-PsScript $SetupPs1 @('doctor', '-SourceCheck', '-Json')
+  } finally {
+    Pop-Location
+  }
+  Assert-True ($rExtSrcDoc.ExitCode -eq 0) ("External cwd setup.ps1 doctor -SourceCheck failed: " + $rExtSrcDoc.ExitCode)
+  $extSrcObj = $rExtSrcDoc.Stdout | ConvertFrom-Json
+  Assert-True ([bool]$extSrcObj.ok -and $extSrcObj.mode -eq 'source') 'External cwd setup.ps1 doctor -SourceCheck must pass in source mode'
+  Step-Pass 'Tier 1 3x repeated install idempotency, zero root file intrusion, OS links, doctor --target, and external cwd -SourceCheck passed'
 
   # 5. Tier 2: Empty target automatic cc-base co-installation when ../cc-base exists
   if (Test-Path -LiteralPath (Join-Path $SiblingCcBase 'setup.ps1')) {
